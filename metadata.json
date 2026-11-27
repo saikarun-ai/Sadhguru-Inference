@@ -1,0 +1,6 @@
+{
+  "name": "Sadhguru",
+  "description": "Multi-provider AI inference engine and cognitive guidance gateway supporting Gemini, FreeLLMAPI, OpenRouter, OpenAI, Anthropic, Groq, Ollama, and custom endpoints.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
