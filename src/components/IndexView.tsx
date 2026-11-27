@@ -10,10 +10,21 @@ import {
 } from 'lucide-react';
 import { PROVIDER_CATALOG } from '../types/inference';
 
-export type NavTargetTab = 'index' | 'playground' | 'emoja' | 'providers' | 'integrate' | 'sessions';
+import type { DocsSubTab } from './DocsView';
+
+export type NavTargetTab =
+  | 'index'
+  | 'presentation'
+  | 'playground'
+  | 'emoja'
+  | 'providers'
+  | 'integrate'
+  | 'docs'
+  | 'sessions'
+  | 'oauth';
 
 interface IndexViewProps {
-  onNavigate: (tab: NavTargetTab) => void;
+  onNavigate: (tab: NavTargetTab, docsSubTab?: DocsSubTab) => void;
   activeProviderName: string;
   sessionCount: number;
 }
@@ -122,10 +133,17 @@ export function IndexView({ onNavigate, activeProviderName, sessionCount }: Inde
             </button>
             <button
               type="button"
-              onClick={() => onNavigate('providers')}
+              onClick={() => onNavigate('presentation')}
               className="px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-medium transition-colors whitespace-nowrap shrink-0"
             >
-              Connect Providers & OAuth
+              Animated Presentation
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('oauth')}
+              className="px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-medium transition-colors whitespace-nowrap shrink-0"
+            >
+              OAuth Login
             </button>
           </div>
         </div>
@@ -277,6 +295,48 @@ export function IndexView({ onNavigate, activeProviderName, sessionCount }: Inde
         </div>
       </section>
 
+      {/* Technical Documentation & Setup Directory */}
+      <section className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900/50 p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+            Architecture Specs, UML & Setup
+          </h2>
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            Inspect the Software Requirements Specification (SRS), component/sequence UML diagrams, and installation steps.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => onNavigate('docs', 'srs')}
+            className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+          >
+            SRS Page
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('docs', 'uml')}
+            className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+          >
+            UML Diagrams
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('docs', 'setup')}
+            className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+          >
+            Install & Config
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('integrate')}
+            className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+          >
+            API SDKs
+          </button>
+        </div>
+      </section>
+
       {/* Quiet Module Directory Footer */}
       <footer className="border-t border-slate-200 dark:border-slate-800 pt-6 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
         <div className="flex flex-wrap items-center gap-4">
@@ -292,7 +352,7 @@ export function IndexView({ onNavigate, activeProviderName, sessionCount }: Inde
           <span aria-hidden="true">·</span>
           <span className="flex items-center gap-1.5">
             <Layers className="w-3.5 h-3.5" aria-hidden="true" />
-            13+ AI Providers
+            {PROVIDER_CATALOG.length} AI Providers
           </span>
           <span aria-hidden="true">·</span>
           <span className="flex items-center gap-1.5">

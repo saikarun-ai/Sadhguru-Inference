@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  KeyRound,
+  LogOut,
   Mic,
   MicOff,
   Moon,
+  Presentation,
   RotateCcw,
   Send,
   Square,
   Sun,
+  UserCheck,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -33,14 +37,18 @@ import {
   saveIntegrityJson,
 } from './lib/cryptoStore';
 import { runDirectInference, runFailoverInference } from './lib/inferenceClient';
+import { logoutAppSession, type AppAuthUser } from './lib/oauthClient';
 import { CrisisCard } from './components/CrisisCard';
 import { ProvidersView } from './components/ProvidersView';
 import { IntegrateView } from './components/IntegrateView';
 import { SessionsView } from './components/SessionsView';
 import { EmojaView } from './components/EmojaView';
-import { IndexView } from './components/IndexView';
+import { IndexView, type NavTargetTab } from './components/IndexView';
+import { DocsView, type DocsSubTab } from './components/DocsView';
+import { OAuthLoginView } from './components/OAuthLoginView';
+import { PresentationView } from './components/PresentationView';
 
-type AppTab = 'index' | 'playground' | 'emoja' | 'providers' | 'integrate' | 'sessions';
+type AppTab = NavTargetTab;
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -95,8 +103,38 @@ const SAMPLE_PROMPTS: Record<WorkflowProfileId, string[]> = {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('index');
+  const [docsSubTab, setDocsSubTab] = useState<DocsSubTab>('srs');
   const [darkMode, setDarkMode] = useState<boolean>(true);
   const [geminiConfigured, setGeminiConfigured] = useState<boolean>(true);
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [authUser, setAuthUser] = useState<AppAuthUser | null>(null);
+
+  function handleNavigate(tab: NavTargetTab, sub?: DocsSubTab) {
+    if (sub) setDocsSubTab(sub);
+    setActiveTab(tab);
+  }
+
+  function handleAuthLogin(token: string, user: AppAuthUser) {
+    setSessionToken(token);
+    setAuthUser(user);
+  }
+
+  async function handleAuthLogout(clearVaultTokens = false) {
+    await logoutAppSession(sessionToken);
+    setSessionToken(null);
+    setAuthUser(null);
+    if (clearVaultTokens) {
+      handleUpdateSettings('openrouter', { apiKey: '' });
+      handleUpdateSettings('custom', { apiKey: '' });
+      if (activeProvider === 'openrouter' || activeProvider === 'custom') {
+        setActiveProvider('gemini');
+      }
+      notify('Logged out and cleared OAuth vault tokens.');
+    } else {
+      notify('Logged out of Sadhguru session.');
+    }
+    setActiveTab('oauth');
+  }
 
   const [profile, setProfile] = useState<WorkflowProfileId>('inner-engineering');
   const [routingMode, setRoutingMode] = useState<RoutingMode>('direct');
@@ -661,7 +699,7 @@ export default function App() {
                 { id: 'playground', label: 'Playground' },
                 { id: 'emoja', label: 'Emoja' },
                 { id: 'providers', label: 'Providers' },
-                { id: 'integrate', label: 'Integrate' },
+                { id: 'docs', label: 'Docs' },
                 { id: 'sessions', label: 'Sessions' },
               ] as const
             ).map((item) => (
@@ -692,6 +730,57 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('presentation')}
+              className={`px-3 py-2 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                activeTab === 'presentation'
+                  ? 'border-amber-600 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                  : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Presentation className="w-3.5 h-3.5" aria-hidden="true" />
+              Deck
+            </button>
+            {authUser ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('oauth')}
+                  title={`Signed in via ${authUser.provider}`}
+                  className={`px-3 py-2 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                    activeTab === 'oauth'
+                      ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                      : 'border-emerald-500/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/20'
+                  }`}
+                >
+                  <UserCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span className="max-w-28 truncate">{authUser.name}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAuthLogout(false)}
+                  aria-label="Log out"
+                  title="Log out"
+                  className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  <LogOut className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setActiveTab('oauth')}
+                className={`px-3 py-2 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                  activeTab === 'oauth'
+                    ? 'border-amber-600 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                    : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                OAuth Login
+              </button>
+            )}
+            <button
+              type="button"
               onClick={handleClearConversation}
               className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
             >
@@ -706,7 +795,15 @@ export default function App() {
       <main className="flex-1 flex flex-col">
         {activeTab === 'index' && (
           <IndexView
-            onNavigate={setActiveTab}
+            onNavigate={handleNavigate}
+            activeProviderName={activeMeta.name}
+            sessionCount={sessions.length}
+          />
+        )}
+
+        {activeTab === 'presentation' && (
+          <PresentationView
+            onNavigate={handleNavigate}
             activeProviderName={activeMeta.name}
             sessionCount={sessions.length}
           />
@@ -1181,6 +1278,30 @@ export default function App() {
           <IntegrateView
             activeProvider={activeProvider}
             settingsMap={settingsMap}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'docs' && (
+          <DocsView
+            initialTab={docsSubTab}
+            geminiConfigured={geminiConfigured}
+            onNotify={notify}
+            onOpenOAuthLogin={() => setActiveTab('oauth')}
+          />
+        )}
+
+        {activeTab === 'oauth' && (
+          <OAuthLoginView
+            authUser={authUser}
+            activeProvider={activeProvider}
+            settingsMap={settingsMap}
+            geminiConfigured={geminiConfigured}
+            onAuthLogin={handleAuthLogin}
+            onAuthLogout={handleAuthLogout}
+            onSelectActiveProvider={setActiveProvider}
+            onUpdateSettings={handleUpdateSettings}
+            onContinueToPlayground={() => setActiveTab('playground')}
             onNotify={notify}
           />
         )}

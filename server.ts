@@ -2,6 +2,7 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import path from 'node:path';
@@ -13,6 +14,98 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+const SESSION_SIGNING_SECRET =
+  process.env.SESSION_SIGNING_SECRET || crypto.randomBytes(32).toString('hex');
+
+interface AppAuthUser {
+  id: string;
+  name: string;
+  email?: string;
+  avatarUrl?: string;
+  provider: 'openrouter' | 'github' | 'oauth-pkce';
+  connectedAt: string;
+}
+
+interface OAuthSessionRecord {
+  sid: string;
+  user: AppAuthUser;
+  expiresAt: number;
+}
+
+const activeSessions = new Map<string, OAuthSessionRecord>();
+
+function signSessionId(sid: string): string {
+  return crypto
+    .createHmac('sha256', SESSION_SIGNING_SECRET)
+    .update(sid)
+    .digest('hex');
+}
+
+function issueAppSession(user: AppAuthUser): { sessionToken: string; user: AppAuthUser } {
+  const sid = crypto.randomUUID();
+  const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
+  activeSessions.set(sid, { sid, user, expiresAt });
+  const sig = signSessionId(sid);
+  return { sessionToken: `${sid}.${sig}`, user };
+}
+
+function extractSessionFromHeader(authHeader: unknown): OAuthSessionRecord | null {
+  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const sid = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!sid || !sig) return null;
+
+  const expected = signSessionId(sid);
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  const record = activeSessions.get(sid);
+  if (!record || record.expiresAt <= Date.now()) {
+    if (record) activeSessions.delete(sid);
+    return null;
+  }
+  return record;
+}
+
+function sanitizeAvatarUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === 'https:' ? parsed.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function assertPublicHttpsUrl(rawUrl: string, label: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid ${label}.`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`${label} must use HTTPS.`);
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
+    throw new Error(`Loopback and internal hosts are blocked for ${label}.`);
+  }
+  if (net.isIP(hostname) && isPrivateOrBlockedIp(hostname)) {
+    throw new Error(`Private IP addresses are not permitted for ${label}.`);
+  }
+  const records = await dns.lookup(hostname, { all: true });
+  if (!records.length || records.some((r) => isPrivateOrBlockedIp(r.address))) {
+    throw new Error(`Resolved host for ${label} is not publicly routable.`);
+  }
+  return parsed;
+}
 
 // Server-side Gemini client (never exposed to browser)
 const geminiClient = process.env.GEMINI_API_KEY
@@ -805,8 +898,129 @@ async function startServer() {
   };
   app.get(['/auth/callback', '/auth/callback/'], oauthCallbackHandler);
 
-  // OpenRouter OAuth PKCE code -> API key exchange
-  app.post('/api/oauth/openrouter/exchange', async (req: Request, res: Response) => {
+  // Authenticated session inspection & revocation
+  app.get('/api/auth/me', (req: Request, res: Response) => {
+    const record = extractSessionFromHeader(req.headers.authorization);
+    if (!record) {
+      res.status(401).json({ authenticated: false, user: null });
+      return;
+    }
+    res.json({ authenticated: true, user: record.user });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const record = extractSessionFromHeader(req.headers.authorization);
+    if (record) {
+      activeSessions.delete(record.sid);
+    }
+    res.json({ ok: true, loggedOut: true });
+  });
+
+  // GitHub OAuth authorization URL + login exchange (optional server secrets)
+  app.get('/api/oauth/github/url', (req: Request, res: Response) => {
+    const appBase = (process.env.APP_URL || '').replace(/\/+$/, '');
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+    const base = appBase && appBase !== 'MY_APP_URL' ? appBase : reqOrigin;
+    const callbackUrl = base ? `${base}/auth/callback?provider=github` : '/auth/callback?provider=github';
+
+    const clientId = (process.env.GITHUB_CLIENT_ID || '').trim();
+    if (!clientId) {
+      res.json({
+        configured: false,
+        callbackUrl,
+        error: 'Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET in environment secrets to enable GitHub OAuth login.',
+      });
+      return;
+    }
+
+    const state = crypto.randomUUID();
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: callbackUrl,
+      scope: 'read:user user:email',
+      state,
+    });
+    res.json({
+      configured: true,
+      callbackUrl,
+      state,
+      url: `https://github.com/login/oauth/authorize?${params.toString()}`,
+    });
+  });
+
+  app.post('/api/oauth/github/login', async (req: Request, res: Response) => {
+    try {
+      const clientId = (process.env.GITHUB_CLIENT_ID || '').trim();
+      const clientSecret = (process.env.GITHUB_CLIENT_SECRET || '').trim();
+      if (!clientId || !clientSecret) {
+        res.status(400).json({ error: 'GitHub OAuth is not configured on the server.' });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const code = typeof body.code === 'string' ? body.code.trim() : '';
+      const redirectUri = typeof body.redirectUri === 'string' ? body.redirectUri.trim() : '';
+      if (!code) {
+        res.status(400).json({ error: 'Authorization code is required.' });
+        return;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      try {
+        const tokenResp = await fetch('https://github.com/login/oauth/access_token', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            client_id: clientId,
+            client_secret: clientSecret,
+            code,
+            ...(redirectUri ? { redirect_uri: redirectUri } : {}),
+          }),
+        });
+        const tokenData = (await tokenResp.json().catch(() => ({}))) as Record<string, unknown>;
+        const accessToken = typeof tokenData.access_token === 'string' ? tokenData.access_token : '';
+        if (!tokenResp.ok || !accessToken) {
+          throw new Error(String(tokenData.error_description || tokenData.error || 'GitHub token exchange failed.'));
+        }
+
+        const userResp = await fetch('https://api.github.com/user', {
+          signal: controller.signal,
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'sadhguru-inference-engine',
+          },
+        });
+        const profile = (await userResp.json().catch(() => ({}))) as Record<string, unknown>;
+        if (!userResp.ok || !profile.id) {
+          throw new Error('Failed to load GitHub user profile.');
+        }
+
+        const session = issueAppSession({
+          id: `github:${String(profile.id)}`,
+          name: String(profile.name || profile.login || 'GitHub User'),
+          email: typeof profile.email === 'string' ? profile.email : undefined,
+          avatarUrl: sanitizeAvatarUrl(profile.avatar_url),
+          provider: 'github',
+          connectedAt: new Date().toISOString(),
+        });
+        res.json(session);
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'GitHub login failed.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // OpenRouter OAuth PKCE code -> API key exchange + signed app session
+  app.post(['/api/oauth/openrouter/exchange', '/api/oauth/openrouter/login'], async (req: Request, res: Response) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const code = typeof body.code === 'string' ? body.code.trim() : '';
@@ -833,7 +1047,36 @@ async function startServer() {
         if (!resp.ok || typeof data.key !== 'string') {
           throw new Error(String(data.error || `OpenRouter OAuth exchange HTTP ${resp.status}`));
         }
-        res.json({ key: data.key });
+
+        let keyLabel = 'OpenRouter Member';
+        try {
+          const infoResp = await fetch('https://openrouter.ai/api/v1/key', {
+            signal: controller.signal,
+            headers: { Authorization: `Bearer ${data.key}` },
+          });
+          if (infoResp.ok) {
+            const infoJson = (await infoResp.json().catch(() => ({}))) as { data?: { label?: string } };
+            if (infoJson.data?.label) {
+              keyLabel = String(infoJson.data.label);
+            }
+          }
+        } catch {
+          // optional label lookup
+        }
+
+        const fingerprint = crypto.createHash('sha256').update(data.key).digest('hex').slice(0, 12);
+        const session = issueAppSession({
+          id: `openrouter:${fingerprint}`,
+          name: keyLabel,
+          provider: 'openrouter',
+          connectedAt: new Date().toISOString(),
+        });
+
+        res.json({
+          key: data.key,
+          sessionToken: session.sessionToken,
+          user: session.user,
+        });
       } finally {
         clearTimeout(timer);
       }
@@ -843,11 +1086,12 @@ async function startServer() {
     }
   });
 
-  // Generic 3P OAuth 2.0 PKCE token exchange (SSRF-hardened HTTPS endpoint)
-  app.post('/api/oauth/pkce/exchange', async (req: Request, res: Response) => {
+  // Generic 3P OAuth 2.0 PKCE token exchange + optional OIDC userinfo login (SSRF-hardened)
+  app.post(['/api/oauth/pkce/exchange', '/api/oauth/pkce/login'], async (req: Request, res: Response) => {
     try {
       const body = (req.body || {}) as Record<string, unknown>;
       const tokenUrl = typeof body.tokenUrl === 'string' ? body.tokenUrl.trim() : '';
+      const userInfoUrl = typeof body.userInfoUrl === 'string' ? body.userInfoUrl.trim() : '';
       const code = typeof body.code === 'string' ? body.code.trim() : '';
       const codeVerifier = typeof body.codeVerifier === 'string' ? body.codeVerifier.trim() : '';
       const clientId = typeof body.clientId === 'string' ? body.clientId.trim() : '';
@@ -858,31 +1102,10 @@ async function startServer() {
         return;
       }
 
-      let parsed: URL;
-      try {
-        parsed = new URL(tokenUrl);
-      } catch {
-        res.status(400).json({ error: 'Invalid OAuth token URL.' });
-        return;
-      }
-      if (parsed.protocol !== 'https:') {
-        res.status(400).json({ error: 'OAuth token endpoint must use HTTPS.' });
-        return;
-      }
-      const hostname = parsed.hostname.toLowerCase();
-      if (hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
-        res.status(400).json({ error: 'Loopback and internal hosts are blocked.' });
-        return;
-      }
-      if (net.isIP(hostname) && isPrivateOrBlockedIp(hostname)) {
-        res.status(400).json({ error: 'Private IP addresses are not permitted.' });
-        return;
-      }
-      const records = await dns.lookup(hostname, { all: true });
-      if (!records.length || records.some((r) => isPrivateOrBlockedIp(r.address))) {
-        res.status(400).json({ error: 'Resolved OAuth token host is not publicly routable.' });
-        return;
-      }
+      const parsedTokenUrl = await assertPublicHttpsUrl(tokenUrl, 'OAuth token URL');
+      const parsedUserInfoUrl = userInfoUrl
+        ? await assertPublicHttpsUrl(userInfoUrl, 'OAuth userinfo URL')
+        : null;
 
       const form = new URLSearchParams({
         grant_type: 'authorization_code',
@@ -895,7 +1118,7 @@ async function startServer() {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 15000);
       try {
-        const resp = await fetch(parsed.toString(), {
+        const resp = await fetch(parsedTokenUrl.toString(), {
           method: 'POST',
           signal: controller.signal,
           headers: {
@@ -909,7 +1132,49 @@ async function startServer() {
         if (!resp.ok || !accessToken) {
           throw new Error(String(data.error_description || data.error || `OAuth token exchange HTTP ${resp.status}`));
         }
-        res.json({ accessToken });
+
+        let displayName = `${parsedTokenUrl.hostname} User`;
+        let email: string | undefined;
+        let avatarUrl: string | undefined;
+        let subId = crypto.createHash('sha256').update(accessToken).digest('hex').slice(0, 12);
+
+        if (parsedUserInfoUrl) {
+          try {
+            const uiResp = await fetch(parsedUserInfoUrl.toString(), {
+              signal: controller.signal,
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                Accept: 'application/json',
+              },
+            });
+            if (uiResp.ok) {
+              const ui = (await uiResp.json().catch(() => ({}))) as Record<string, unknown>;
+              if (ui.sub || ui.id) subId = String(ui.sub || ui.id);
+              if (ui.name || ui.preferred_username || ui.login) {
+                displayName = String(ui.name || ui.preferred_username || ui.login);
+              }
+              if (typeof ui.email === 'string') email = ui.email;
+              avatarUrl = sanitizeAvatarUrl(ui.picture || ui.avatar_url);
+            }
+          } catch {
+            // optional profile enrichment
+          }
+        }
+
+        const session = issueAppSession({
+          id: `pkce:${subId}`,
+          name: displayName,
+          email,
+          avatarUrl,
+          provider: 'oauth-pkce',
+          connectedAt: new Date().toISOString(),
+        });
+
+        res.json({
+          accessToken,
+          sessionToken: session.sessionToken,
+          user: session.user,
+        });
       } finally {
         clearTimeout(timer);
       }
